@@ -113,15 +113,16 @@ export class NavigatorAgent extends BaseAgent<z.ZodType, NavigatorResult> {
           throw error;
         }
 
-        // Try to extract JSON from markdown code blocks if parsing failed
+        // Try to extract JSON from the raw response manually if possible.
+        // Structured output can fail with provider/model-specific errors (e.g. gpt-5
+        // "Cannot read properties of undefined (reading 'map')") even though the raw
+        // response still contains usable JSON text, so attempt recovery for any error.
         const errorMessage = error instanceof Error ? error.message : String(error);
-        if (
-          errorMessage.includes('is not valid JSON') &&
-          response?.raw?.content &&
-          typeof response.raw.content === 'string'
-        ) {
-          const parsed = this.manuallyParseResponse(response.raw.content);
+        const rawText = this.extractTextFromRawContent(response?.raw?.content);
+        if (rawText) {
+          const parsed = this.manuallyParseResponse(rawText);
           if (parsed) {
+            logger.warning(`[${this.modelName}] Recovered from structured output failure via manual JSON extraction`);
             return parsed;
           }
         }

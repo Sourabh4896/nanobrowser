@@ -103,6 +103,14 @@ export abstract class BaseAgent<T extends z.ZodType, M = unknown> {
     return modelName.includes('Llama-4') || modelName.includes('Llama-3.3') || modelName.includes('llama-3.3');
   }
 
+  // gpt-5 models (excluding gpt-5-chat) are served through the OpenAI Responses API.
+  // withStructuredOutput on these models can fail internally with
+  // "Cannot read properties of undefined (reading 'map')", so they use manual JSON extraction.
+  private isGpt5ResponsesApiModel(modelName: string): boolean {
+    const name = modelName.startsWith('openai/') ? modelName.substring(7) : modelName;
+    return name.startsWith('gpt-5') && !name.startsWith('gpt-5-chat');
+  }
+
   // Set whether to use structured output based on the model name
   private setWithStructuredOutput(): boolean {
     if (this.modelName === 'deepseek-reasoner' || this.modelName === 'deepseek-r1') {
@@ -112,6 +120,14 @@ export abstract class BaseAgent<T extends z.ZodType, M = unknown> {
     // Llama API models don't support json_schema response format
     if (this.provider === ProviderTypeEnum.Llama || this.isLlamaModel(this.modelName)) {
       logger.debug(`[${this.modelName}] Llama API doesn't support structured output, using manual JSON extraction`);
+      return false;
+    }
+
+    // gpt-5 Responses API models don't reliably support structured output in @langchain/openai
+    if (this.isGpt5ResponsesApiModel(this.modelName)) {
+      logger.debug(
+        `[${this.modelName}] gpt-5 Responses API doesn't reliably support structured output, using manual JSON extraction`,
+      );
       return false;
     }
 
@@ -157,15 +173,16 @@ export abstract class BaseAgent<T extends z.ZodType, M = unknown> {
           throw error;
         }
 
-        // Try to extract JSON from raw response manually if possible
+        // Try to extract JSON from the raw response manually if possible.
+        // Structured output can fail with provider/model-specific errors (e.g. gpt-5
+        // "Cannot read properties of undefined (reading 'map')") even though the raw
+        // response still contains usable JSON text, so attempt recovery for any error.
         const errorMessage = error instanceof Error ? error.message : String(error);
-        if (
-          errorMessage.includes('is not valid JSON') &&
-          response?.raw?.content &&
-          typeof response.raw.content === 'string'
-        ) {
-          const parsed = this.manuallyParseResponse(response.raw.content);
+        const rawText = this.extractTextFromRawContent(response?.raw?.content);
+        if (rawText) {
+          const parsed = this.manuallyParseResponse(rawText);
           if (parsed) {
+            logger.warning(`[${this.modelName}] Recovered from structured output failure via manual JSON extraction`);
             return parsed;
           }
         }
@@ -223,5 +240,27 @@ export abstract class BaseAgent<T extends z.ZodType, M = unknown> {
       logger.warning('manuallyParseResponse failed', error);
       return undefined;
     }
+  }
+
+  // Extract plain text from a raw model response content, which may be a string
+  // or an array of content blocks (e.g. [{type: 'text', text: '...'}]). Returns
+  // null when there is no usable text to parse.
+  protected extractTextFromRawContent(content: unknown): string | null {
+    if (typeof content === 'string' && content.trim() !== '') {
+      return content;
+    }
+    if (Array.isArray(content)) {
+      const text = content
+        .filter(
+          (item): item is { text: string } =>
+            typeof item === 'object' && item !== null && typeof (item as { text?: unknown }).text === 'string',
+        )
+        .map(item => item.text)
+        .join('\n');
+      if (text.trim() !== '') {
+        return text;
+      }
+    }
+    return null;
   }
 }
